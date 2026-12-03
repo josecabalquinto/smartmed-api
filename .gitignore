@@ -1,0 +1,7 @@
+/vendor/
+/.env
+/.phpunit.result.cache
+/.vercel/
+*.db
+*.sqlite
+*.sqlite3

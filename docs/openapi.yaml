@@ -1,0 +1,596 @@
+openapi: 3.1.0
+info:
+  title: ESP32 Medicine-Counting Prototype API
+  version: 1.0.0
+  description: >
+    Stateless native PHP REST API backed by Turso (libSQL over Hrana v2 HTTP).
+    Designed for an ESP32 + HX711 1 kg load-cell medicine-counting prototype.
+    Note: Calculated counts depend on physical calibration and weighing stability;
+    the API cannot independently verify scale stability or sample placement.
+servers:
+  - url: https://api.example.com/api/v1
+    description: Production HTTPS endpoint
+  - url: http://127.0.0.1:8000/api/v1
+    description: Local PHP development server
+
+security:
+  - DeviceKeyAuth: []
+    BearerSessionAuth: []
+
+components:
+  securitySchemes:
+    DeviceKeyAuth:
+      type: apiKey
+      in: header
+      name: X-Device-Key
+      description: Provisioned device key stored hashed on the server. Required on every endpoint.
+    BearerSessionAuth:
+      type: http
+      scheme: bearer
+      description: Opaque server-side user session token bound to the authenticated device.
+
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              example: VALIDATION_ERROR
+            message:
+              type: string
+              example: Please check the submitted fields.
+            fields:
+              type: object
+              additionalProperties:
+                type: array
+                items:
+                  type: string
+            details:
+              type: object
+              additionalProperties: true
+
+    PaginationMeta:
+      type: object
+      required: [page, per_page, total, total_pages]
+      properties:
+        page: { type: integer, minimum: 1 }
+        per_page: { type: integer, minimum: 1, maximum: 100 }
+        total: { type: integer, minimum: 0 }
+        total_pages: { type: integer, minimum: 0 }
+
+    UserSummary:
+      type: object
+      required: [id, name, username]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        username: { type: string }
+
+    Calibration:
+      type: object
+      required:
+        - id
+        - medicine_id
+        - device_id
+        - tare_raw
+        - one_piece_raw
+        - ten_pieces_raw
+        - sample_quantity
+        - units_per_piece
+        - created_at
+      properties:
+        id: { type: integer }
+        medicine_id: { type: integer }
+        device_id: { type: integer }
+        tare_raw: { type: integer, minimum: -8388607, maximum: 8388606 }
+        one_piece_raw: { type: integer, minimum: -8388607, maximum: 8388606 }
+        ten_pieces_raw: { type: integer, minimum: -8388607, maximum: 8388606 }
+        sample_quantity: { type: integer, enum: [10] }
+        units_per_piece:
+          type: number
+          format: double
+          description: Signed calibration factor ((ten_pieces_raw - tare_raw) / 10). Negative sign is preserved.
+        created_at: { type: string, format: date-time }
+
+    Medicine:
+      type: object
+      required:
+        - id
+        - code
+        - name
+        - strength
+        - form
+        - low_stock_threshold
+        - is_active
+        - quantity
+        - inventory_version
+        - low_stock
+        - created_at
+        - updated_at
+      properties:
+        id: { type: integer }
+        code: { type: string, maxLength: 64 }
+        name: { type: string, maxLength: 200 }
+        strength: { type: [string, "null"], maxLength: 100 }
+        form: { type: [string, "null"], maxLength: 100 }
+        low_stock_threshold: { type: integer, minimum: 0 }
+        is_active: { type: boolean }
+        quantity: { type: [integer, "null"], minimum: 0 }
+        inventory_version: { type: integer, minimum: 0 }
+        low_stock:
+          type: [boolean, "null"]
+          description: Null when quantity is unknown; otherwise quantity <= low_stock_threshold.
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    MedicineDetail:
+      allOf:
+        - $ref: "#/components/schemas/Medicine"
+        - type: object
+          required: [latest_calibration]
+          properties:
+            latest_calibration:
+              oneOf:
+                - $ref: "#/components/schemas/Calibration"
+                - type: "null"
+
+    InventoryCountResult:
+      type: object
+      required:
+        - count_id
+        - medicine_id
+        - previous_quantity
+        - quantity
+        - difference
+        - inventory_version
+        - saved_at
+      properties:
+        count_id: { type: integer }
+        medicine_id: { type: integer }
+        previous_quantity: { type: [integer, "null"] }
+        quantity: { type: integer, minimum: 0 }
+        difference: { type: [integer, "null"] }
+        inventory_version: { type: integer, minimum: 1 }
+        saved_at: { type: string, format: date-time }
+
+paths:
+  /auth/login:
+    post:
+      summary: Authenticate a user session bound to the calling device
+      security:
+        - DeviceKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, password]
+              properties:
+                username: { type: string, minLength: 1, maxLength: 100 }
+                password: { type: string, minLength: 1, maxLength: 255 }
+      responses:
+        "200":
+          description: Session created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [token, expires_at, user]
+                    properties:
+                      token: { type: string }
+                      expires_at: { type: string, format: date-time }
+                      user: { $ref: "#/components/schemas/UserSummary" }
+        "401":
+          description: Invalid device key (DEVICE_UNAUTHORIZED) or invalid credentials (INVALID_CREDENTIALS)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "429":
+          description: Login rate limit exceeded
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /auth/me:
+    get:
+      summary: Return current authenticated user, device, and session expiration
+      responses:
+        "200":
+          description: Session details
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [expires_at, user, device]
+                    properties:
+                      expires_at: { type: string, format: date-time }
+                      user: { $ref: "#/components/schemas/UserSummary" }
+                      device:
+                        type: object
+                        required: [id, name]
+                        properties:
+                          id: { type: integer }
+                          name: { type: string }
+        "401":
+          description: Unauthorized or expired session
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /auth/logout:
+    post:
+      summary: Revoke the current session token
+      responses:
+        "204":
+          description: Session revoked
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /medicines:
+    get:
+      summary: List medicines with inventory status
+      parameters:
+        - in: query
+          name: q
+          schema: { type: string, maxLength: 100 }
+          description: Case-insensitive substring filter on medicine code or name
+        - in: query
+          name: archived
+          schema: { type: string, enum: ["false", "true", "0", "1", "only", "all"], default: "false" }
+        - in: query
+          name: page
+          schema: { type: integer, minimum: 1, default: 1 }
+        - in: query
+          name: per_page
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        "200":
+          description: Paginated medicines list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Medicine" }
+                  meta: { $ref: "#/components/schemas/PaginationMeta" }
+        "422":
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+    post:
+      summary: Create a medicine with an unknown initial inventory balance
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code, name]
+              properties:
+                code: { type: string, minLength: 1, maxLength: 64 }
+                name: { type: string, minLength: 1, maxLength: 200 }
+                strength: { type: [string, "null"], maxLength: 100 }
+                form: { type: [string, "null"], maxLength: 100 }
+                low_stock_threshold: { type: integer, minimum: 0, maximum: 1000000, default: 0 }
+      responses:
+        "201":
+          description: Medicine created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: "#/components/schemas/Medicine" }
+        "409":
+          description: Duplicate medicine code (DUPLICATE_MEDICINE_CODE)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "422":
+          description: Validation error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /medicines/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: integer, minimum: 1 }
+    get:
+      summary: Get medicine details, current inventory, and latest calibration for this device
+      responses:
+        "200":
+          description: Medicine detail
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: "#/components/schemas/MedicineDetail" }
+        "404":
+          description: Medicine not found (MEDICINE_NOT_FOUND)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+    patch:
+      summary: Update medicine metadata or archive/unarchive status (never inventory quantity)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                code: { type: string, minLength: 1, maxLength: 64 }
+                name: { type: string, minLength: 1, maxLength: 200 }
+                strength: { type: [string, "null"], maxLength: 100 }
+                form: { type: [string, "null"], maxLength: 100 }
+                low_stock_threshold: { type: integer, minimum: 0, maximum: 1000000 }
+                is_active: { type: boolean }
+      responses:
+        "200":
+          description: Medicine updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: "#/components/schemas/Medicine" }
+        "404":
+          description: Medicine not found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "409":
+          description: Duplicate medicine code
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "422":
+          description: Validation error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /medicines/{id}/calibrations/latest:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: integer, minimum: 1 }
+    get:
+      summary: Get the latest calibration for this medicine and authenticated device
+      responses:
+        "200":
+          description: Latest calibration
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: "#/components/schemas/Calibration" }
+        "404":
+          description: Medicine not found or calibration not found (CALIBRATION_NOT_FOUND)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /medicines/{id}/calibrations:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: integer, minimum: 1 }
+    post:
+      summary: Save a new 10-piece calibration record (idempotent per device + request_id)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [request_id, tare_raw, one_piece_raw, ten_pieces_raw, sample_quantity]
+              properties:
+                request_id: { type: string, format: uuid }
+                tare_raw: { type: integer, minimum: -8388607, maximum: 8388606 }
+                one_piece_raw: { type: integer, minimum: -8388607, maximum: 8388606 }
+                ten_pieces_raw: { type: integer, minimum: -8388607, maximum: 8388606 }
+                sample_quantity: { type: integer, enum: [10] }
+      responses:
+        "200":
+          description: Idempotent replay of previously saved calibration
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: "#/components/schemas/Calibration" }
+        "201":
+          description: Calibration created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: "#/components/schemas/Calibration" }
+        "403":
+          description: Replay belongs to another user
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "404":
+          description: Medicine not found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "409":
+          description: Archived medicine (MEDICINE_ARCHIVED) or idempotency conflict (IDEMPOTENCY_CONFLICT)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "422":
+          description: Invalid calibration readings or signals
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /inventory/counts:
+    get:
+      summary: List historical inventory counts (newest first)
+      parameters:
+        - in: query
+          name: medicine_id
+          schema: { type: integer, minimum: 1 }
+        - in: query
+          name: page
+          schema: { type: integer, minimum: 1, default: 1 }
+        - in: query
+          name: per_page
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        "200":
+          description: Paginated count history
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - count_id
+                        - medicine
+                        - user_name
+                        - device_name
+                        - calibration_id
+                        - previous_quantity
+                        - quantity
+                        - difference
+                        - inventory_version
+                        - saved_at
+                      properties:
+                        count_id: { type: integer }
+                        medicine:
+                          type: object
+                          required: [id, code, name]
+                          properties:
+                            id: { type: integer }
+                            code: { type: string }
+                            name: { type: string }
+                        user_name: { type: string }
+                        device_name: { type: string }
+                        calibration_id: { type: integer }
+                        previous_quantity: { type: [integer, "null"] }
+                        quantity: { type: integer }
+                        difference: { type: [integer, "null"] }
+                        inventory_version: { type: integer }
+                        saved_at: { type: string, format: date-time }
+                  meta: { $ref: "#/components/schemas/PaginationMeta" }
+
+    post:
+      summary: Replace medicine stock from a fresh HX711 weighing count (idempotent + optimistic locking)
+      description: >
+        Calculates unrounded_count = (reading_raw - tare_raw) / units_per_piece and rounds nonnegative
+        values using half-up rounding (PHP_ROUND_HALF_UP). Negative unrounded counts are rejected.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+                - request_id
+                - medicine_id
+                - calibration_id
+                - tare_raw
+                - reading_raw
+                - expected_inventory_version
+              properties:
+                request_id: { type: string, format: uuid }
+                medicine_id: { type: integer, minimum: 1 }
+                calibration_id: { type: integer, minimum: 1 }
+                tare_raw: { type: integer, minimum: -8388607, maximum: 8388606 }
+                reading_raw: { type: integer, minimum: -8388607, maximum: 8388606 }
+                expected_inventory_version: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: Idempotent replay of previously saved count
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: "#/components/schemas/InventoryCountResult" }
+        "201":
+          description: Count saved and inventory balance replaced
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: "#/components/schemas/InventoryCountResult" }
+        "403":
+          description: Replay belongs to another user
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "404":
+          description: Medicine or calibration not found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "409":
+          description: >
+            INVENTORY_VERSION_CONFLICT (includes error.details.current_quantity and error.details.current_version),
+            IDEMPOTENCY_CONFLICT, or MEDICINE_ARCHIVED.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "422":
+          description: Invalid reading, calibration mismatch, or negative count reading
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
