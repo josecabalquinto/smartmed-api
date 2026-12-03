@@ -8,7 +8,7 @@ info:
     Note: Calculated counts depend on physical calibration and weighing stability;
     the API cannot independently verify scale stability or sample placement.
 servers:
-  - url: https://api.example.com/api/v1
+  - url: https://smartmed-api.vercel.app/api/v1
     description: Production HTTPS endpoint
   - url: http://127.0.0.1:8000/api/v1
     description: Local PHP development server
